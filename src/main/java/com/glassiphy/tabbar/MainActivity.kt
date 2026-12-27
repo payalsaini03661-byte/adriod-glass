@@ -16,6 +16,7 @@ import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.TextView
 import com.glassiphy.tabbar.btn.MorphButtonView
+import com.glassiphy.tabbar.glasses.GlassesView
 import com.glassiphy.tabbar.menu.LiquidMenuView
 import com.glassiphy.tabbar.slider.SliderView
 import com.glassiphy.tabbar.switchcontrol.SwitchView
@@ -41,7 +42,8 @@ class MainActivity : Activity() {
         "slider" to "Slider",
         "switch" to "Switch",
         "btn" to "Button",
-        "menu" to "Menu"
+        "menu" to "Menu",
+        "glasses" to "Glasses"
     )
     private val tabButtons = HashMap<String, Button>()
 
@@ -192,6 +194,12 @@ class MainActivity : Activity() {
                 onItemSelected = { item -> statusText.text = "Action: ${item.label}" }
                 statusText.text = "Tap ••• to morph"
             }
+            "glasses" -> GlassesView(this).apply {
+                setBackdropBitmap(sharedBackdrop)
+                setBackdropMode(mode)
+                onItemTapped = { _, text -> statusText.text = "Tapped: $text" }
+                statusText.text = "Press interactive cards & pills"
+            }
             else -> TabBarView(this).apply {
                 setBackdropBitmap(sharedBackdrop)
                 setBackdropMode(mode)
@@ -217,6 +225,7 @@ class MainActivity : Activity() {
             is SwitchView -> v.setBackdropMode(mode)
             is MorphButtonView -> v.setBackdropMode(mode)
             is LiquidMenuView -> v.setBackdropMode(mode)
+            is GlassesView -> v.setBackdropMode(mode)
         }
     }
 

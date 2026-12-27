@@ -4,7 +4,7 @@ Self-contained, drop-in **Kotlin + OpenGL ES 3.0** ports of the Liquid Glass Web
 
 ---
 
-## Included Components (Batch 1)
+## Included Components
 
 | Component | View Class | Package | Key Methods / Callbacks |
 |---|---|---|---|
@@ -13,6 +13,7 @@ Self-contained, drop-in **Kotlin + OpenGL ES 3.0** ports of the Liquid Glass Web
 | **Switch** | `SwitchView` | `com.glassiphy.tabbar.switchcontrol` | `setBackdropBitmap`, `setBackdropMode`, `setOn`, `toggle`, `setPreviewScale`, `onCheckedChanged` |
 | **Morph Button** | `MorphButtonView` | `com.glassiphy.tabbar.btn` | `setBackdropBitmap`, `setBackdropMode`, `setGlassVariant`, `triggerAll`, `onButtonStateChanged` |
 | **Liquid Morph Menu** | `LiquidMenuView` | `com.glassiphy.tabbar.menu` | `setBackdropBitmap`, `setBackdropMode`, `setGlassVariant`, `toggleMenu`, `onItemSelected` |
+| **Glasses (Cards & Pills)** | `GlassesView` | `com.glassiphy.tabbar.glasses` | `setBackdropBitmap`, `setBackdropMode`, `setSmoothness`, `onItemTapped` |
 
 > Every component extends `GLSurfaceView` with `RENDERMODE_WHEN_DIRTY`, immutable `glTexStorage2D` FBOs, tight `glScissor` caching, and `dp` conversion — so you can drop any component into any screen (and instantiate multiple independent copies) while keeping performance smooth even on budget Android devices.
 
