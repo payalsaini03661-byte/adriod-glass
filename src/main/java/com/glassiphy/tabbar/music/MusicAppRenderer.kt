@@ -14,8 +14,10 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import androidx.core.graphics.PathParser
+import com.glassiphy.tabbar.core.gl.GLOW_COVERAGE_EXTENT
 import com.glassiphy.tabbar.core.gl.GlProgram
 import com.glassiphy.tabbar.core.gl.GlUtils
+import com.glassiphy.tabbar.core.gl.Glow
 import com.glassiphy.tabbar.core.gl.PixelRect
 import com.glassiphy.tabbar.core.gl.RenderTarget
 import com.glassiphy.tabbar.core.glass.GlassBackgroundUniforms
@@ -131,6 +133,10 @@ class MusicAppRenderer(
     private lateinit var progResting: GlProgram
     private lateinit var progInnerShadow: GlProgram
     private lateinit var progDownsample: GlProgram
+    private lateinit var progGlow: GlProgram
+    private var glowCoverageTex = 0
+    private val bigGlowMatrix = Glow.makeBigGlowMatrix()
+    private val littleGlowMatrixDark = Glow.makeLittleGlowMatrix(true)
 
     private lateinit var rtBackdrop: RenderTarget
     private lateinit var rtPlatter: RenderTarget
@@ -148,6 +154,7 @@ class MusicAppRenderer(
     private var lastNormalKey = ""
     private var lastSelectedKey = ""
     private var lastPlatterKey = ""
+    private var lastOverlayKey = ""
     private var lastDirtyRect: PixelRect? = null
     private var backdropDirty = true
     private var lastTimestamp: Double? = null
@@ -217,6 +224,8 @@ class MusicAppRenderer(
         progResting = GlUtils.createProgram(Shaders.FULLSCREEN_VERTEX_GLSL, Shaders.RESTING_LENS_FRAG_GLSL, "resting")
         progInnerShadow = GlUtils.createProgram(Shaders.FULLSCREEN_VERTEX_GLSL, Shaders.INNER_SHADOW_FRAG_GLSL, "innerShadow")
         progDownsample = GlUtils.createProgram(Shaders.FULLSCREEN_VERTEX_GLSL, Shaders.BINOMIAL_DOWNSAMPLE_FRAG_GLSL, "downsample")
+        progGlow = GlUtils.createProgram(Shaders.FULLSCREEN_VERTEX_GLSL, Shaders.FLEX_GLOW_FRAG_GLSL, "flexGlow")
+        glowCoverageTex = Glow.createGlowCoverageTexture()
 
         rtBackdrop = GlUtils.createRenderTarget(2, 2, true)
         rtPlatter = GlUtils.createRenderTarget(2, 2, true)
@@ -235,6 +244,7 @@ class MusicAppRenderer(
         lastNormalKey = ""
         lastSelectedKey = ""
         lastPlatterKey = ""
+        lastOverlayKey = ""
         lastDirtyRect = null
     }
 
@@ -274,6 +284,7 @@ class MusicAppRenderer(
         lastNormalKey = ""
         lastSelectedKey = ""
         lastPlatterKey = ""
+        lastOverlayKey = ""
         lastDirtyRect = null
     }
 
@@ -897,7 +908,7 @@ class MusicAppRenderer(
         val liftScale = 1.0 + tabConfig.itemContent.liftContentScale * state.expansion.coerceIn(0.0, 1.0)
         val pfs = state.platterFlex.scale
         val pft = state.platterFlex.translation
-        val normalKey = "${state.itemsRevision}|$vw|$vh|$dpr|${"%.2f".format(state.platter.x)}|${"%.2f".format(state.platter.y)}|${"%.3f".format(pfs.x)}|${"%.2f".format(pft.x)}"
+        val normalKey = "${state.itemsRevision}|$vw|$vh|$dpr|${"%.2f".format(state.platter.x)}|${"%.2f".format(state.platter.y)}|${"%.3f".format(pfs.x)}|${"%.3f".format(pfs.y)}|${"%.2f".format(pft.x)}|${"%.2f".format(pft.y)}"
         if (normalKey != lastNormalKey) {
             val nr = contentRenderer.renderNormal(vw, vh, dpr, state.items, state.itemCenters, tabConfig, pfs)
             GlUtils.uploadBitmapRegionFlipped(normalContentTex, nr.bitmap, nr.x, nr.y, nr.fullH)
@@ -929,7 +940,13 @@ class MusicAppRenderer(
 
         val platterGlass = resolveGlass("regular", SizeD(state.platter.width, state.platter.height), "dark", dpr)
         val platterParams = buildGlassBackgroundUniforms(platterGlass, pw.toDouble(), ph.toDouble(), dpr, true)
-        val platterKey = "${"%.2f".format(pCx)}|${"%.2f".format(pCy)}|${"%.2f".format(pW)}|${"%.2f".format(pH)}"
+        val glow = state.platterGlow
+        val glowKey = if (glow != null) {
+            val lKey = glow.little?.let { "${"%.3f".format(it.alpha)},${"%.1f".format(it.location.x)},${"%.1f".format(it.location.y)},${"%.2f".format(it.scale)}" } ?: ""
+            val tKey = glow.tails.joinToString(";") { "${"%.2f".format(it.alpha)},${"%.2f".format(it.scale)}" }
+            "${"%.3f".format(glow.bigAlpha)}|$lKey|$tKey"
+        } else "none"
+        val platterKey = "${"%.2f".format(pCx)}|${"%.2f".format(pCy)}|${"%.2f".format(pW)}|${"%.2f".format(pH)}|$glowKey"
         if (platterKey != lastPlatterKey || forceCopy) {
             copyFbo(rtBackdrop.fbo, rtPlatter.fbo, frameDirty)
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtPlatter.fbo)
@@ -950,6 +967,53 @@ class MusicAppRenderer(
             GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtPlatter.fbo)
             scissor(frameDirty)
             drawHighlight(pCx, pCy, pW * 0.5, pH * 0.5, pRad, platterGlass.gradientOvalization.toFloat(), platterGlass.highlightSpread.toFloat(), 1f, rtScratch.texture)
+
+            // Exact FlexInteraction GlowContainer pass (96x96 GlowCoverage LUT)
+            if (glow != null) {
+                fun drawGlowPass(matrix: DoubleArray, opacity: Double, localized: Boolean, gx: Double, gy: Double, ex: Double, ey: Double) {
+                    if (opacity <= 0.001) return
+                    copyFbo(rtPlatter.fbo, rtScratch.fbo, frameDirty)
+                    GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtPlatter.fbo)
+                    scissor(frameDirty)
+                    GLES30.glEnable(GLES30.GL_BLEND)
+                    GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
+                    GLES30.glUseProgram(progGlow.program)
+                    GLES30.glUniform2f(progGlow.loc("uViewportSize"), fVw, fVh)
+                    GLES30.glUniform2f(progGlow.loc("uPlatterCenter"), pCx.toFloat(), pCy.toFloat())
+                    GLES30.glUniform2f(progGlow.loc("uPlatterHalfSize"), (pW * 0.5).toFloat(), (pH * 0.5).toFloat())
+                    GLES30.glUniform1f(progGlow.loc("uPlatterRadius"), pRad.toFloat())
+                    GLES30.glUniform4f(progGlow.loc("uColorRow0"), matrix[0].toFloat(), matrix[1].toFloat(), matrix[2].toFloat(), matrix[3].toFloat())
+                    GLES30.glUniform4f(progGlow.loc("uColorRow1"), matrix[5].toFloat(), matrix[6].toFloat(), matrix[7].toFloat(), matrix[8].toFloat())
+                    GLES30.glUniform4f(progGlow.loc("uColorRow2"), matrix[10].toFloat(), matrix[11].toFloat(), matrix[12].toFloat(), matrix[13].toFloat())
+                    GLES30.glUniform4f(progGlow.loc("uColorBias"), matrix[4].toFloat(), matrix[9].toFloat(), matrix[14].toFloat(), 0f)
+                    GLES30.glUniform1f(progGlow.loc("uOpacity"), opacity.toFloat())
+                    GLES30.glUniform1i(progGlow.loc("uLocalized"), if (localized) 1 else 0)
+                    GLES30.glUniform2f(progGlow.loc("uGlowCenter"), gx.toFloat(), gy.toFloat())
+                    GLES30.glUniform2f(progGlow.loc("uGlowExtent"), ex.toFloat(), ey.toFloat())
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rtScratch.texture)
+                    GLES30.glUniform1i(progGlow.loc("uBackdrop"), 0)
+                    GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+                    GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, glowCoverageTex)
+                    GLES30.glUniform1i(progGlow.loc("uCoverage"), 1)
+                    quad()
+                }
+                val pcx0 = state.platter.x + state.platter.width * 0.5
+                val pcy0 = state.platter.y + state.platter.height * 0.5
+                drawGlowPass(bigGlowMatrix, glow.bigAlpha, false, pCx, pCy, 1.0, 1.0)
+                fun drawLoc(item: com.glassiphy.tabbar.core.math.GlowLocationOutput?) {
+                    if (item == null || item.alpha <= 0.001) return
+                    val lx = state.platter.x + item.location.x
+                    val ly = state.platter.y + item.location.y
+                    val gx = pcx0 + (lx - pcx0) * pfs.x + pft.x * pfs.x
+                    val gy = pcy0 + (ly - pcy0) * pfs.y + pft.y * pfs.y
+                    val ext = item.diameter * GLOW_COVERAGE_EXTENT * item.scale
+                    drawGlowPass(littleGlowMatrixDark, item.alpha, true, gx, gy, ext * pfs.x, ext * pfs.y)
+                }
+                for (t in glow.tails) drawLoc(t)
+                drawLoc(glow.little)
+            }
+
             GLES30.glDisable(GLES30.GL_SCISSOR_TEST)
             GlUtils.buildBinomialMipmap(rtPlatter, progDownsample, vao, frameDirty)
             lastPlatterKey = platterKey
@@ -1045,6 +1109,7 @@ class MusicAppRenderer(
                 copyFbo(rtLensComposite.fbo, rtLensBg.fbo, frameDirty)
                 GlUtils.buildBinomialMipmap(rtLensBg, progDownsample, vao, frameDirty)
                 GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtLensComposite.fbo)
+                GLES30.glViewport(0, 0, pw, ph)
                 scissor(frameDirty)
                 GLES30.glEnable(GLES30.GL_BLEND)
                 GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE_MINUS_SRC_ALPHA)
@@ -1060,29 +1125,78 @@ class MusicAppRenderer(
             quad()
         }
 
-        // Selected red vibrant icon row inside lens
+        // Selected red vibrant icon row inside lens (with EXACT contentWarp + materialWarp!)
         val selMat = resolveAdaptiveColor(tabConfig.tintColor, "dark")
-        GLES30.glUseProgram(progVibrant.program)
-        GLES30.glUniform4f(progVibrant.loc("uColorRow0"), selMat[0].toFloat(), selMat[1].toFloat(), selMat[2].toFloat(), selMat[3].toFloat())
-        GLES30.glUniform4f(progVibrant.loc("uColorRow1"), selMat[5].toFloat(), selMat[6].toFloat(), selMat[7].toFloat(), selMat[8].toFloat())
-        GLES30.glUniform4f(progVibrant.loc("uColorRow2"), selMat[10].toFloat(), selMat[11].toFloat(), selMat[12].toFloat(), selMat[13].toFloat())
-        GLES30.glUniform4f(progVibrant.loc("uColorBias"), selMat[4].toFloat(), selMat[9].toFloat(), selMat[14].toFloat(), 0f)
-        GLES30.glUniform1f(progVibrant.loc("uOpacity"), 1f)
-        GLES30.glUniform1i(progVibrant.loc("uUseCutout"), 1)
-        GLES30.glUniform2f(progVibrant.loc("uViewportSize"), fVw, fVh)
-        GLES30.glUniform2f(progVibrant.loc("uCutoutCenter"), lCx.toFloat(), lCy.toFloat())
-        GLES30.glUniform2f(progVibrant.loc("uCutoutHalfSize"), (lW * 0.5).toFloat(), (lH * 0.5).toFloat())
-        GLES30.glUniform1f(progVibrant.loc("uCutoutRadius"), lRad.toFloat())
-        GLES30.glUniform1i(progVibrant.loc("uInvertCutout"), 1)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rtPlatter.texture)
-        GLES30.glUniform1i(progVibrant.loc("uBackdrop"), 0)
-        GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
-        GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, selectedContentTex)
-        GLES30.glUniform1i(progVibrant.loc("uCoverage"), 1)
-        quad()
+        val drawSelectedVibrant: (Int) -> Unit = { targetFbo ->
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, targetFbo)
+            scissor(frameDirty)
+            GLES30.glUseProgram(progVibrant.program)
+            GLES30.glUniform4f(progVibrant.loc("uColorRow0"), selMat[0].toFloat(), selMat[1].toFloat(), selMat[2].toFloat(), selMat[3].toFloat())
+            GLES30.glUniform4f(progVibrant.loc("uColorRow1"), selMat[5].toFloat(), selMat[6].toFloat(), selMat[7].toFloat(), selMat[8].toFloat())
+            GLES30.glUniform4f(progVibrant.loc("uColorRow2"), selMat[10].toFloat(), selMat[11].toFloat(), selMat[12].toFloat(), selMat[13].toFloat())
+            GLES30.glUniform4f(progVibrant.loc("uColorBias"), selMat[4].toFloat(), selMat[9].toFloat(), selMat[14].toFloat(), 0f)
+            GLES30.glUniform1f(progVibrant.loc("uOpacity"), 1f)
+            GLES30.glUniform1i(progVibrant.loc("uUseCutout"), 1)
+            GLES30.glUniform2f(progVibrant.loc("uViewportSize"), fVw, fVh)
+            GLES30.glUniform2f(progVibrant.loc("uCutoutCenter"), lCx.toFloat(), lCy.toFloat())
+            GLES30.glUniform2f(progVibrant.loc("uCutoutHalfSize"), (lW * 0.5).toFloat(), (lH * 0.5).toFloat())
+            GLES30.glUniform1f(progVibrant.loc("uCutoutRadius"), lRad.toFloat())
+            GLES30.glUniform1i(progVibrant.loc("uInvertCutout"), 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rtPlatter.texture)
+            GLES30.glUniform1i(progVibrant.loc("uBackdrop"), 0)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE1)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, selectedContentTex)
+            GLES30.glUniform1i(progVibrant.loc("uCoverage"), 1)
+            quad()
+        }
 
         if (lift > 1.0 / 512.0) {
+            // 1) Draw selected content to rtWarped (non-mipmapped)
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtWarped.fbo)
+            scissor(frameDirty)
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            drawSelectedVibrant(rtWarped.fbo)
+
+            // 2) contentWarp (-17.5 * lift, 11.2 pt map, ovalization 0.5) -> rtWarped2
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtWarped2.fbo)
+            scissor(frameDirty)
+            GLES30.glClearColor(0f, 0f, 0f, 0f)
+            GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT)
+            GLES30.glUseProgram(progWarp.program)
+            GLES30.glUniform2f(progWarp.loc("uViewportSize"), fVw, fVh)
+            GLES30.glUniform2f(progWarp.loc("uCenter"), lCx.toFloat(), lCy.toFloat())
+            GLES30.glUniform2f(progWarp.loc("uHalfSize"), (lW * 0.5).toFloat(), (lH * 0.5).toFloat())
+            GLES30.glUniform1f(progWarp.loc("uCornerRadius"), lRad.toFloat())
+            GLES30.glUniform1f(progWarp.loc("uOvalization"), 0.5f)
+            GLES30.glUniform1f(progWarp.loc("uMapHeight"), 11.2f)
+            GLES30.glUniform1f(progWarp.loc("uAmount"), (tabConfig.lens.contentDisplacementAmount * lift).toFloat())
+            GLES30.glUniform1f(progWarp.loc("uOpacity"), 1f)
+            GLES30.glUniform1i(progWarp.loc("uClipToLens"), 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rtWarped.texture)
+            GLES30.glUniform1i(progWarp.loc("uSource"), 0)
+            quad()
+
+            // 3) materialWarp (contentLensingAmount & contentLensingHeight) -> rtLensComposite
+            GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, rtLensComposite.fbo)
+            scissor(frameDirty)
+            GLES30.glUseProgram(progWarp.program)
+            GLES30.glUniform2f(progWarp.loc("uViewportSize"), fVw, fVh)
+            GLES30.glUniform2f(progWarp.loc("uCenter"), lCx.toFloat(), lCy.toFloat())
+            GLES30.glUniform2f(progWarp.loc("uHalfSize"), (lW * 0.5).toFloat(), (lH * 0.5).toFloat())
+            GLES30.glUniform1f(progWarp.loc("uCornerRadius"), lRad.toFloat())
+            GLES30.glUniform1f(progWarp.loc("uOvalization"), 0f)
+            GLES30.glUniform1f(progWarp.loc("uMapHeight"), max(lensGlassLifted.contentLensingHeight, 0.1).toFloat())
+            GLES30.glUniform1f(progWarp.loc("uAmount"), lensGlassInterp.contentLensingAmount.toFloat())
+            GLES30.glUniform1f(progWarp.loc("uOpacity"), 1f)
+            GLES30.glUniform1i(progWarp.loc("uClipToLens"), 1)
+            GLES30.glActiveTexture(GLES30.GL_TEXTURE0)
+            GLES30.glBindTexture(GLES30.GL_TEXTURE_2D, rtWarped2.texture)
+            GLES30.glUniform1i(progWarp.loc("uSource"), 0)
+            quad()
+
             GLES30.glUseProgram(progInnerShadow.program)
             GLES30.glUniform2f(progInnerShadow.loc("uViewportSize"), fVw, fVh)
             GLES30.glUniform2f(progInnerShadow.loc("uCenter"), lCx.toFloat(), lCy.toFloat())
@@ -1092,6 +1206,8 @@ class MusicAppRenderer(
             GLES30.glUniform1f(progInnerShadow.loc("uShadowOffsetY"), (7.0 * lift).toFloat())
             GLES30.glUniform1f(progInnerShadow.loc("uOpacity"), (0.06 * lift).toFloat())
             quad()
+        } else {
+            drawSelectedVibrant(rtLensComposite.fbo)
         }
 
         // Blit final TabBar scene to screen
@@ -1268,10 +1384,25 @@ class MusicAppRenderer(
     // ─── Pass 4: Crisp icons & text overlay (TopBar, Hero, Mini Player, Menu) ─────
     private fun renderCrispOverlay() {
         val pw = rtBackdrop.width; val ph = rtBackdrop.height
-        val bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
-        bmp.setHasAlpha(true)
-        bmp.isPremultiplied = true
-        val canvas = Canvas(bmp)
+        val sf = searchFlex.output()
+        val mf = miniFlex.output()
+        val hf = heroPlayFlex.output()
+        val groupAlpha = if (menuMorph.running) menuMorph.frame().groupAlpha else if (menuOpen) 0.0 else 1.0
+        val menuAlpha = if (menuMorph.running) menuMorph.frame().menuAlpha else if (menuOpen) 1.0 else 0.0
+        val hasMiniCover = synchronized(songCovers) { songCovers.containsKey(currentSong.id) }
+        val overlayKey = "$activeTabId|${currentSong.id}|$hasMiniCover|$isPlaying|$isHeroPlaying|$isStarred|" +
+            "$menuOpen|$menuHoverIndex|${"%.2f".format(groupAlpha)}|${"%.2f".format(menuAlpha)}|" +
+            "${"%.3f".format(sf.scale.x)},${"%.1f".format(sf.translation.x)},${"%.1f".format(sf.translation.y)}|" +
+            "${"%.3f".format(mf.scale.x)},${"%.1f".format(mf.translation.x)},${"%.1f".format(mf.translation.y)}|" +
+            "${"%.3f".format(hf.scale.x)},${"%.1f".format(hf.translation.x)},${"%.1f".format(hf.translation.y)}|" +
+            "$pw|$ph|${heroBackdrop.inkColor}"
+
+        if (overlayKey != lastOverlayKey) {
+            lastOverlayKey = overlayKey
+            val bmp = Bitmap.createBitmap(pw, ph, Bitmap.Config.ARGB_8888)
+            bmp.setHasAlpha(true)
+            bmp.isPremultiplied = true
+            val canvas = Canvas(bmp)
         canvas.scale(dpr.toFloat(), dpr.toFloat())
 
         val ink = heroBackdrop.inkColor
@@ -1417,8 +1548,9 @@ class MusicAppRenderer(
             }
         }
 
-        GlUtils.uploadFullBitmapFlipped(overlayTex, bmp)
-        bmp.recycle()
+            GlUtils.uploadFullBitmapFlipped(overlayTex, bmp)
+            bmp.recycle()
+        }
 
         GLES30.glBindFramebuffer(GLES30.GL_FRAMEBUFFER, 0)
         GLES30.glViewport(0, 0, pw, ph)
