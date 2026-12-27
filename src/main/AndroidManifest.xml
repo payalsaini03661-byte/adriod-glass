@@ -1,6 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <uses-feature
         android:glEsVersion="0x00030000"
         android:required="true" />
@@ -8,7 +10,7 @@
     <application
         android:allowBackup="true"
         android:hardwareAccelerated="true"
-        android:label="Glassiphy TabBar"
+        android:label="Glassiphy Music"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.NoActionBar">
 
